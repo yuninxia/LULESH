@@ -202,6 +202,34 @@ void Release(T **ptr)
 
 /******************************************/
 
+/* Gather node data into contiguous per-element arrays for GPU-friendly access */
+void GatherNodeDataForElems(Domain& domain) {
+    Index_t numElem = domain.numElem();
+    Index_t *nodelist = &domain.m_nodelist[0];
+    Real_t *x = &domain.m_x[0]; Real_t *y = &domain.m_y[0]; Real_t *z = &domain.m_z[0];
+    Real_t *xd = &domain.m_xd[0]; Real_t *yd = &domain.m_yd[0]; Real_t *zd = &domain.m_zd[0];
+    Real_t *gx = domain.m_gx; Real_t *gy = domain.m_gy; Real_t *gz = domain.m_gz;
+    Real_t *gxd = domain.m_gxd; Real_t *gyd = domain.m_gyd; Real_t *gzd = domain.m_gzd;
+
+    #pragma omp target teams num_teams(TEAMS) thread_limit(THREADS) if(USE_GPU == 1)
+    #pragma omp distribute parallel for
+    for (Index_t i = 0; i < numElem; ++i) {
+        const Index_t *elemToNode = &nodelist[Index_t(8)*i];
+        Index_t base = i * 8;
+        for (int j = 0; j < 8; ++j) {
+            Index_t n = elemToNode[j];
+            gx[base+j]  = x[n];
+            gy[base+j]  = y[n];
+            gz[base+j]  = z[n];
+            gxd[base+j] = xd[n];
+            gyd[base+j] = yd[n];
+            gzd[base+j] = zd[n];
+        }
+    }
+}
+
+/******************************************/
+
 /* Work Routines */
 
 static inline
@@ -573,6 +601,10 @@ void IntegrateStressForElems( Domain &domain,
   Real_t *y = &domain.m_y[0];
   Real_t *z = &domain.m_z[0];
 
+  Real_t *gx = domain.m_gx;
+  Real_t *gy = domain.m_gy;
+  Real_t *gz = domain.m_gz;
+
   Real_t *fx = &domain.m_fx[0];
   Real_t *fy = &domain.m_fy[0];
   Real_t *fz = &domain.m_fz[0];
@@ -589,7 +621,7 @@ void IntegrateStressForElems( Domain &domain,
                                 map(alloc:fx_elem[:numElem8], fy_elem[:numElem8], fz_elem[:numElem8]) if(USE_GPU == 1)
 
   #pragma omp target data map(alloc: x[:numNode], y[:numNode], z[:numNode]) \
-                          map(alloc:    nodelist[:numElem8]) \
+                          map(alloc:    nodelist[:numElem8], gx[:numElem8], gy[:numElem8], gz[:numElem8]) \
                           map(alloc: sigxx[:numElem], sigyy[:numElem], sigzz[:numElem], determ[:numElem]) \
                           map(alloc: fx_local[:8], fy_local[:8], fz_local[:8]) if(USE_GPU == 1)
   {
@@ -605,44 +637,13 @@ void IntegrateStressForElems( Domain &domain,
       Real_t z_local[8] ;
       determ[k] = Real_t(10.0);
 
-      // get nodal coordinates from global arrays and copy into local arrays.
-      // CollectDomainNodesToElemNodes(domain, elemToNode, x_local, y_local, z_local);
-      // inline the function to get rid of references to domain.
-      Index_t nd0i = elemToNode[0] ;
-      Index_t nd1i = elemToNode[1] ;
-      Index_t nd2i = elemToNode[2] ;
-      Index_t nd3i = elemToNode[3] ;
-      Index_t nd4i = elemToNode[4] ;
-      Index_t nd5i = elemToNode[5] ;
-      Index_t nd6i = elemToNode[6] ;
-      Index_t nd7i = elemToNode[7] ;
-
-      x_local[0] = x[nd0i];
-      x_local[1] = x[nd1i];
-      x_local[2] = x[nd2i];
-      x_local[3] = x[nd3i];
-      x_local[4] = x[nd4i];
-      x_local[5] = x[nd5i];
-      x_local[6] = x[nd6i];
-      x_local[7] = x[nd7i];
-
-      y_local[0] = y[nd0i];
-      y_local[1] = y[nd1i];
-      y_local[2] = y[nd2i];
-      y_local[3] = y[nd3i];
-      y_local[4] = y[nd4i];
-      y_local[5] = y[nd5i];
-      y_local[6] = y[nd6i];
-      y_local[7] = y[nd7i];
-
-      z_local[0] = z[nd0i];
-      z_local[1] = z[nd1i];
-      z_local[2] = z[nd2i];
-      z_local[3] = z[nd3i];
-      z_local[4] = z[nd4i];
-      z_local[5] = z[nd5i];
-      z_local[6] = z[nd6i];
-      z_local[7] = z[nd7i];
+      // get nodal coordinates from gathered arrays (contiguous access)
+      Index_t base = k * 8;
+      for (Index_t lnode = 0; lnode < 8; ++lnode) {
+         x_local[lnode] = gx[base+lnode];
+         y_local[lnode] = gy[base+lnode];
+         z_local[lnode] = gz[base+lnode];
+      }
 
       // Volume calculation involves extra work for numerical consistency
       CalcElemShapeFunctionDerivatives(x_local, y_local, z_local,
@@ -878,6 +879,10 @@ void CalcFBHourglassForceForElems( Domain &domain,
    Real_t *yd = &domain.m_yd[0];
    Real_t *zd = &domain.m_zd[0];
 
+   Real_t *gxd = domain.m_gxd;
+   Real_t *gyd = domain.m_gyd;
+   Real_t *gzd = domain.m_gzd;
+
    Real_t *fx = &domain.m_fx[0];
    Real_t *fy = &domain.m_fy[0];
    Real_t *fz = &domain.m_fz[0];
@@ -896,6 +901,7 @@ void CalcFBHourglassForceForElems( Domain &domain,
                                        x8n[:numElem8], y8n[:numElem8], z8n[:numElem8], \
                                        determ[:numElem], \
                                        xd[:numNode], yd[:numNode], zd[:numNode], \
+                                       gxd[:numElem8], gyd[:numElem8], gzd[:numElem8], \
                                        nodelist[:numElem8] ) \
                             map(to: ss[:numElem], elemMass[:numElem], \
                                     hourg, numthreads) if(USE_GPU == 1)
@@ -1013,41 +1019,12 @@ void CalcFBHourglassForceForElems( Domain &domain,
       mass1 = elemMass[i2];
       volume13 = cbrt(determ[i2]);
 
-      Index_t n0si2 = elemToNode[0];
-      Index_t n1si2 = elemToNode[1];
-      Index_t n2si2 = elemToNode[2];
-      Index_t n3si2 = elemToNode[3];
-      Index_t n4si2 = elemToNode[4];
-      Index_t n5si2 = elemToNode[5];
-      Index_t n6si2 = elemToNode[6];
-      Index_t n7si2 = elemToNode[7];
-
-      xd1[0] = xd[n0si2];
-      xd1[1] = xd[n1si2];
-      xd1[2] = xd[n2si2];
-      xd1[3] = xd[n3si2];
-      xd1[4] = xd[n4si2];
-      xd1[5] = xd[n5si2];
-      xd1[6] = xd[n6si2];
-      xd1[7] = xd[n7si2];
-
-      yd1[0] = yd[n0si2];
-      yd1[1] = yd[n1si2];
-      yd1[2] = yd[n2si2];
-      yd1[3] = yd[n3si2];
-      yd1[4] = yd[n4si2];
-      yd1[5] = yd[n5si2];
-      yd1[6] = yd[n6si2];
-      yd1[7] = yd[n7si2];
-
-      zd1[0] = zd[n0si2];
-      zd1[1] = zd[n1si2];
-      zd1[2] = zd[n2si2];
-      zd1[3] = zd[n3si2];
-      zd1[4] = zd[n4si2];
-      zd1[5] = zd[n5si2];
-      zd1[6] = zd[n6si2];
-      zd1[7] = zd[n7si2];
+      // Read velocities from gathered arrays (contiguous access)
+      for (Index_t lnode = 0; lnode < 8; ++lnode) {
+         xd1[lnode] = gxd[i3+lnode];
+         yd1[lnode] = gyd[i3+lnode];
+         zd1[lnode] = gzd[i3+lnode];
+      }
 
       coefficient = - hourg * Real_t(0.01) * ss1 * mass1 / volume13;
 
@@ -1089,37 +1066,12 @@ void CalcFBHourglassForceForElems( Domain &domain,
          fz_local[7] = hgfz[7];
       }
       else {
-         fx[n0si2] += hgfx[0];
-         fy[n0si2] += hgfy[0];
-         fz[n0si2] += hgfz[0];
-
-         fx[n1si2] += hgfx[1];
-         fy[n1si2] += hgfy[1];
-         fz[n1si2] += hgfz[1];
-
-         fx[n2si2] += hgfx[2];
-         fy[n2si2] += hgfy[2];
-         fz[n2si2] += hgfz[2];
-
-         fx[n3si2] += hgfx[3];
-         fy[n3si2] += hgfy[3];
-         fz[n3si2] += hgfz[3];
-
-         fx[n4si2] += hgfx[4];
-         fy[n4si2] += hgfy[4];
-         fz[n4si2] += hgfz[4];
-
-         fx[n5si2] += hgfx[5];
-         fy[n5si2] += hgfy[5];
-         fz[n5si2] += hgfz[5];
-
-         fx[n6si2] += hgfx[6];
-         fy[n6si2] += hgfy[6];
-         fz[n6si2] += hgfz[6];
-
-         fx[n7si2] += hgfx[7];
-         fy[n7si2] += hgfy[7];
-         fz[n7si2] += hgfz[7];
+         for (Index_t lnode = 0; lnode < 8; ++lnode) {
+            Index_t gnode = elemToNode[lnode];
+            fx[gnode] += hgfx[lnode];
+            fy[gnode] += hgfy[lnode];
+            fz[gnode] += hgfz[lnode];
+         }
       }
     }
    }
@@ -1180,6 +1132,10 @@ void CalcHourglassControlForElems(Domain& domain,
    Real_t *y = &domain.m_y[0];
    Real_t *z = &domain.m_z[0];
 
+   Real_t *gx = domain.m_gx;
+   Real_t *gy = domain.m_gy;
+   Real_t *gz = domain.m_gz;
+
    Real_t *volo = &domain.m_volo[0];
    Real_t *v = &domain.m_v[0];
    Index_t *nodelist = &domain.m_nodelist[0];
@@ -1192,7 +1148,7 @@ void CalcHourglassControlForElems(Domain& domain,
 
    /* start loop over elements */
    #pragma omp target data map(alloc: x[:numNode], y[:numNode], z[:numNode], \
-                                       nodelist[:numElem8]) \
+                                       nodelist[:numElem8], gx[:numElem8], gy[:numElem8], gz[:numElem8]) \
                            map(to:    volo[:numElem], v[:numElem]) if(USE_GPU == 1)
    {
    # pragma omp target teams num_teams(TEAMS) thread_limit(THREADS) if (USE_GPU == 1)
@@ -1204,44 +1160,13 @@ void CalcHourglassControlForElems(Domain& domain,
       // Index_t* elemToNode = domain.nodelist(i);
       Index_t* elemToNode = &nodelist[Index_t(8)*i];
 
-      // CollectDomainNodesToElemNodes(domain, elemToNode, x1, y1, z1);
-
-      // inline the function manually
-      Index_t nd0i = elemToNode[0] ;
-      Index_t nd1i = elemToNode[1] ;
-      Index_t nd2i = elemToNode[2] ;
-      Index_t nd3i = elemToNode[3] ;
-      Index_t nd4i = elemToNode[4] ;
-      Index_t nd5i = elemToNode[5] ;
-      Index_t nd6i = elemToNode[6] ;
-      Index_t nd7i = elemToNode[7] ;
-
-      x1[0] = x[nd0i];
-      x1[1] = x[nd1i];
-      x1[2] = x[nd2i];
-      x1[3] = x[nd3i];
-      x1[4] = x[nd4i];
-      x1[5] = x[nd5i];
-      x1[6] = x[nd6i];
-      x1[7] = x[nd7i];
-
-      y1[0] = y[nd0i];
-      y1[1] = y[nd1i];
-      y1[2] = y[nd2i];
-      y1[3] = y[nd3i];
-      y1[4] = y[nd4i];
-      y1[5] = y[nd5i];
-      y1[6] = y[nd6i];
-      y1[7] = y[nd7i];
-
-      z1[0] = z[nd0i];
-      z1[1] = z[nd1i];
-      z1[2] = z[nd2i];
-      z1[3] = z[nd3i];
-      z1[4] = z[nd4i];
-      z1[5] = z[nd5i];
-      z1[6] = z[nd6i];
-      z1[7] = z[nd7i];
+      // Read from gathered arrays (contiguous access)
+      Index_t base = i * 8;
+      for (Index_t lnode = 0; lnode < 8; ++lnode) {
+         x1[lnode] = gx[base+lnode];
+         y1[lnode] = gy[base+lnode];
+         z1[lnode] = gz[base+lnode];
+      }
 
       CalcElemVolumeDerivative(pfx, pfy, pfz, x1, y1, z1);
 
@@ -1872,6 +1797,14 @@ void CalcKinematicsForElems( Domain &domain, Real_t *vnew,
   Real_t *xd = &domain.m_xd[0];
   Real_t *yd = &domain.m_yd[0];
   Real_t *zd = &domain.m_zd[0];
+
+  Real_t *gx = domain.m_gx;
+  Real_t *gy = domain.m_gy;
+  Real_t *gz = domain.m_gz;
+  Real_t *gxd = domain.m_gxd;
+  Real_t *gyd = domain.m_gyd;
+  Real_t *gzd = domain.m_gzd;
+
   Real_t *dxx = &domain.m_dxx[0];
   Real_t *dyy = &domain.m_dyy[0];
   Real_t *dzz = &domain.m_dzz[0];
@@ -1884,7 +1817,9 @@ void CalcKinematicsForElems( Domain &domain, Real_t *vnew,
   // loop over all elements
   # pragma omp target data map(alloc:    xd[:numNode], yd[:numNode], zd[:numNode]) \
                            map(alloc: x[:numNode], y[:numNode], z[:numNode], \
-                                      nodelist[:numElem8]) \
+                                      nodelist[:numElem8], \
+                                      gx[:numElem8], gy[:numElem8], gz[:numElem8], \
+                                      gxd[:numElem8], gyd[:numElem8], gzd[:numElem8]) \
                            map(to:    volo[:numElem], v[:numElem], deltaTime) \
                            map(from:  delv[:numElem], arealg[:numElem]) \
                            map(alloc: dxx[:numElem], dyy[:numElem], dzz[:numElem]) \
@@ -1910,44 +1845,16 @@ void CalcKinematicsForElems( Domain &domain, Real_t *vnew,
       // const Index_t* const elemToNode = domain.nodelist(k) ;
       const Index_t* elemToNode = &nodelist[Index_t(8)*k];
 
-      // get nodal coordinates from global arrays and copy into local arrays.
-      // CollectDomainNodesToElemNodes(domain, elemToNode, x_local, y_local, z_local);
-
-      Index_t nd0i = elemToNode[0] ;
-      Index_t nd1i = elemToNode[1] ;
-      Index_t nd2i = elemToNode[2] ;
-      Index_t nd3i = elemToNode[3] ;
-      Index_t nd4i = elemToNode[4] ;
-      Index_t nd5i = elemToNode[5] ;
-      Index_t nd6i = elemToNode[6] ;
-      Index_t nd7i = elemToNode[7] ;
-
-      x_local[0] = x[nd0i];
-      x_local[1] = x[nd1i];
-      x_local[2] = x[nd2i];
-      x_local[3] = x[nd3i];
-      x_local[4] = x[nd4i];
-      x_local[5] = x[nd5i];
-      x_local[6] = x[nd6i];
-      x_local[7] = x[nd7i];
-
-      y_local[0] = y[nd0i];
-      y_local[1] = y[nd1i];
-      y_local[2] = y[nd2i];
-      y_local[3] = y[nd3i];
-      y_local[4] = y[nd4i];
-      y_local[5] = y[nd5i];
-      y_local[6] = y[nd6i];
-      y_local[7] = y[nd7i];
-
-      z_local[0] = z[nd0i];
-      z_local[1] = z[nd1i];
-      z_local[2] = z[nd2i];
-      z_local[3] = z[nd3i];
-      z_local[4] = z[nd4i];
-      z_local[5] = z[nd5i];
-      z_local[6] = z[nd6i];
-      z_local[7] = z[nd7i];
+      // get nodal coordinates and velocities from gathered arrays (contiguous access)
+      Index_t base = k * 8;
+      for (Index_t lnode = 0; lnode < 8; ++lnode) {
+         x_local[lnode]  = gx[base+lnode];
+         y_local[lnode]  = gy[base+lnode];
+         z_local[lnode]  = gz[base+lnode];
+         xd_local[lnode] = gxd[base+lnode];
+         yd_local[lnode] = gyd[base+lnode];
+         zd_local[lnode] = gzd[base+lnode];
+      }
 
       // volume calculations
       volume = CalcElemVolume(x_local, y_local, z_local );
@@ -1958,15 +1865,6 @@ void CalcKinematicsForElems( Domain &domain, Real_t *vnew,
       // set characteristic length
       arealg[k] = CalcElemCharacteristicLength(x_local, y_local, z_local,
                                                volume);
-
-      // get nodal velocities from global array and copy into local arrays.
-      for( Index_t lnode=0 ; lnode<8 ; ++lnode )
-      {
-        Index_t gnode = elemToNode[lnode];
-        xd_local[lnode] = xd[gnode];
-        yd_local[lnode] = yd[gnode];
-        zd_local[lnode] = zd[gnode];
-      }
 
       Real_t dt2 = Real_t(0.5) * deltaTime;
       for ( Index_t j=0 ; j<8 ; ++j )
@@ -2079,6 +1977,13 @@ void CalcMonotonicQGradientsForElems(Domain& domain, Real_t vnew[])
    Real_t *yd = &domain.m_yd[0];
    Real_t *zd = &domain.m_zd[0];
 
+   Real_t *gx = domain.m_gx;
+   Real_t *gy = domain.m_gy;
+   Real_t *gz = domain.m_gz;
+   Real_t *gxd = domain.m_gxd;
+   Real_t *gyd = domain.m_gyd;
+   Real_t *gzd = domain.m_gzd;
+
    Real_t *volo = &domain.m_volo[0];
 
    Real_t *delv_zeta = &domain.m_delv_zeta[0];
@@ -2093,7 +1998,8 @@ void CalcMonotonicQGradientsForElems(Domain& domain, Real_t vnew[])
   // loop over all elements
   # pragma omp target data map(alloc: xd[:numNode], yd[:numNode], zd[:numNode]) \
                            map(alloc: x[:numNode], y[:numNode], z[:numNode], \
-                                      nodelist[:numElem8]) \
+                                      gx[:numElem8], gy[:numElem8], gz[:numElem8], \
+                                      gxd[:numElem8], gyd[:numElem8], gzd[:numElem8]) \
                            map(to: volo[:numElem]) \
                            map(alloc: delv_zeta[:allElem], delx_zeta[:numElem],  \
                                       delv_eta[:allElem], delx_eta[:numElem],  delv_xi[:allElem], delx_xi[:numElem]) \
@@ -2107,69 +2013,62 @@ void CalcMonotonicQGradientsForElems(Domain& domain, Real_t vnew[])
       Real_t ax,ay,az ;
       Real_t dxv,dyv,dzv ;
 
-      const Index_t *elemToNode = &nodelist[Index_t(8.0) * i];
-      Index_t n0 = elemToNode[0] ;
-      Index_t n1 = elemToNode[1] ;
-      Index_t n2 = elemToNode[2] ;
-      Index_t n3 = elemToNode[3] ;
-      Index_t n4 = elemToNode[4] ;
-      Index_t n5 = elemToNode[5] ;
-      Index_t n6 = elemToNode[6] ;
-      Index_t n7 = elemToNode[7] ;
+      Index_t base = i * 8;
 
-      Real_t x0 = x[n0] ;
-      Real_t x1 = x[n1] ;
-      Real_t x2 = x[n2] ;
-      Real_t x3 = x[n3] ;
-      Real_t x4 = x[n4] ;
-      Real_t x5 = x[n5] ;
-      Real_t x6 = x[n6] ;
-      Real_t x7 = x[n7] ;
+      // Read from gathered arrays (contiguous access)
+      Real_t x0 = gx[base+0] ;
+      Real_t x1 = gx[base+1] ;
+      Real_t x2 = gx[base+2] ;
+      Real_t x3 = gx[base+3] ;
+      Real_t x4 = gx[base+4] ;
+      Real_t x5 = gx[base+5] ;
+      Real_t x6 = gx[base+6] ;
+      Real_t x7 = gx[base+7] ;
 
-      Real_t y0 = y[n0] ;
-      Real_t y1 = y[n1] ;
-      Real_t y2 = y[n2] ;
-      Real_t y3 = y[n3] ;
-      Real_t y4 = y[n4] ;
-      Real_t y5 = y[n5] ;
-      Real_t y6 = y[n6] ;
-      Real_t y7 = y[n7] ;
+      Real_t y0 = gy[base+0] ;
+      Real_t y1 = gy[base+1] ;
+      Real_t y2 = gy[base+2] ;
+      Real_t y3 = gy[base+3] ;
+      Real_t y4 = gy[base+4] ;
+      Real_t y5 = gy[base+5] ;
+      Real_t y6 = gy[base+6] ;
+      Real_t y7 = gy[base+7] ;
 
-      Real_t z0 = z[n0] ;
-      Real_t z1 = z[n1] ;
-      Real_t z2 = z[n2] ;
-      Real_t z3 = z[n3] ;
-      Real_t z4 = z[n4] ;
-      Real_t z5 = z[n5] ;
-      Real_t z6 = z[n6] ;
-      Real_t z7 = z[n7] ;
+      Real_t z0 = gz[base+0] ;
+      Real_t z1 = gz[base+1] ;
+      Real_t z2 = gz[base+2] ;
+      Real_t z3 = gz[base+3] ;
+      Real_t z4 = gz[base+4] ;
+      Real_t z5 = gz[base+5] ;
+      Real_t z6 = gz[base+6] ;
+      Real_t z7 = gz[base+7] ;
 
-      Real_t xv0 = xd[n0] ;
-      Real_t xv1 = xd[n1] ;
-      Real_t xv2 = xd[n2] ;
-      Real_t xv3 = xd[n3] ;
-      Real_t xv4 = xd[n4] ;
-      Real_t xv5 = xd[n5] ;
-      Real_t xv6 = xd[n6] ;
-      Real_t xv7 = xd[n7] ;
+      Real_t xv0 = gxd[base+0] ;
+      Real_t xv1 = gxd[base+1] ;
+      Real_t xv2 = gxd[base+2] ;
+      Real_t xv3 = gxd[base+3] ;
+      Real_t xv4 = gxd[base+4] ;
+      Real_t xv5 = gxd[base+5] ;
+      Real_t xv6 = gxd[base+6] ;
+      Real_t xv7 = gxd[base+7] ;
 
-      Real_t yv0 = yd[n0] ;
-      Real_t yv1 = yd[n1] ;
-      Real_t yv2 = yd[n2] ;
-      Real_t yv3 = yd[n3] ;
-      Real_t yv4 = yd[n4] ;
-      Real_t yv5 = yd[n5] ;
-      Real_t yv6 = yd[n6] ;
-      Real_t yv7 = yd[n7] ;
+      Real_t yv0 = gyd[base+0] ;
+      Real_t yv1 = gyd[base+1] ;
+      Real_t yv2 = gyd[base+2] ;
+      Real_t yv3 = gyd[base+3] ;
+      Real_t yv4 = gyd[base+4] ;
+      Real_t yv5 = gyd[base+5] ;
+      Real_t yv6 = gyd[base+6] ;
+      Real_t yv7 = gyd[base+7] ;
 
-      Real_t zv0 = zd[n0] ;
-      Real_t zv1 = zd[n1] ;
-      Real_t zv2 = zd[n2] ;
-      Real_t zv3 = zd[n3] ;
-      Real_t zv4 = zd[n4] ;
-      Real_t zv5 = zd[n5] ;
-      Real_t zv6 = zd[n6] ;
-      Real_t zv7 = zd[n7] ;
+      Real_t zv0 = gzd[base+0] ;
+      Real_t zv1 = gzd[base+1] ;
+      Real_t zv2 = gzd[base+2] ;
+      Real_t zv3 = gzd[base+3] ;
+      Real_t zv4 = gzd[base+4] ;
+      Real_t zv5 = gzd[base+5] ;
+      Real_t zv6 = gzd[base+6] ;
+      Real_t zv7 = gzd[base+7] ;
 
       Real_t vol = volo[i] * vnew[i] ;
       Real_t norm = Real_t(1.0) / ( vol + ptiny ) ;
@@ -3045,8 +2944,13 @@ void LagrangeLeapFrog(Domain& domain)
 
    /* calculate nodal forces, accelerations, velocities, positions, with
     * applied boundary conditions and slide surface considerations */
+   /* Gather node data for force kernels (old positions/velocities) */
+   GatherNodeDataForElems(domain);
+
    LagrangeNodal(domain);
 
+   /* Re-gather after node updates for element kernels (new positions/velocities) */
+   GatherNodeDataForElems(domain);
 
 #ifdef SEDOV_SYNC_POS_VEL_LATE
 #endif
@@ -3211,11 +3115,22 @@ int main(int argc, char *argv[])
 
    Index_t *nodelist = &locDom->m_nodelist[0];
 
+   Real_t *gx  = locDom->m_gx;
+   Real_t *gy  = locDom->m_gy;
+   Real_t *gz  = locDom->m_gz;
+   Real_t *gxd = locDom->m_gxd;
+   Real_t *gyd = locDom->m_gyd;
+   Real_t *gzd = locDom->m_gzd;
+
    #pragma omp target enter data map(to:x[0:numNode],y[0:numNode],z[0:numNode], \
                                        fx[0:numNode],fy[0:numNode],fz[0:numNode], \
                                        xd[0:numNode],yd[0:numNode],zd[0:numNode], \
                                        xdd[0:numNode],ydd[0:numNode],zdd[0:numNode], \
                                        nodelist[:numElem8]) \
+                                 if (USE_GPU == 1)
+
+   #pragma omp target enter data map(alloc:gx[0:numElem8],gy[0:numElem8],gz[0:numElem8], \
+                                           gxd[0:numElem8],gyd[0:numElem8],gzd[0:numElem8]) \
                                  if (USE_GPU == 1)
 
 
@@ -3239,7 +3154,11 @@ int main(int argc, char *argv[])
                                    fx[0:numNode],fy[0:numNode],fz[0:numNode], \
                                    xd[0:numNode],yd[0:numNode],zd[0:numNode], \
                                    xdd[0:numNode],ydd[0:numNode],zdd[0:numNode]) \
-                               map(delete:nodelist[:numElem8])  if (USE_GPU == 1) 
+                               map(delete:nodelist[:numElem8])  if (USE_GPU == 1)
+
+  #pragma omp target exit data map(delete:gx[0:numElem8],gy[0:numElem8],gz[0:numElem8], \
+                                          gxd[0:numElem8],gyd[0:numElem8],gzd[0:numElem8]) \
+                               if (USE_GPU == 1)
 
    // Use reduced max elapsed time
    double elapsed_time;

@@ -569,9 +569,17 @@ class Domain {
    Index_t m_maxPlaneSize ;
    Index_t m_maxEdgeSize ;
 
-   // OMP hack 
+   // OMP hack
    Index_t *m_nodeElemStart ;
    Index_t *m_nodeElemCornerList ;
+
+   // Gathered node data for GPU-friendly contiguous access (8 nodes per element)
+   Real_t *m_gx ;    // [numElem * 8] - gathered x coordinates
+   Real_t *m_gy ;    // [numElem * 8] - gathered y coordinates
+   Real_t *m_gz ;    // [numElem * 8] - gathered z coordinates
+   Real_t *m_gxd ;   // [numElem * 8] - gathered x velocities
+   Real_t *m_gyd ;   // [numElem * 8] - gathered y velocities
+   Real_t *m_gzd ;   // [numElem * 8] - gathered z velocities
 
    // Used in setup
    Index_t m_rowMin, m_rowMax;
@@ -630,3 +638,6 @@ void CommMonoQ(Domain& domain);
 // lulesh-init
 void InitMeshDecomp(Int_t numRanks, Int_t myRank,
                     Int_t *col, Int_t *row, Int_t *plane, Int_t *side);
+
+// Gather node data into contiguous per-element arrays for GPU-friendly access
+void GatherNodeDataForElems(Domain& domain);

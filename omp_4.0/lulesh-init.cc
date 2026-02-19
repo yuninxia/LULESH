@@ -181,6 +181,17 @@ Domain::Domain(Int_t numRanks, Index_t colLoc,
    //set initial deltatime base on analytic CFL calculation
    deltatime() = (Real_t(.5)*cbrt(volo(0)))/sqrt(Real_t(2.0)*einit);
 
+   // Allocate gathered node data arrays for GPU-friendly contiguous access
+   {
+      Index_t numElem8 = numElem() * 8;
+      m_gx  = static_cast<Real_t *>(malloc(sizeof(Real_t) * numElem8)) ;
+      m_gy  = static_cast<Real_t *>(malloc(sizeof(Real_t) * numElem8)) ;
+      m_gz  = static_cast<Real_t *>(malloc(sizeof(Real_t) * numElem8)) ;
+      m_gxd = static_cast<Real_t *>(malloc(sizeof(Real_t) * numElem8)) ;
+      m_gyd = static_cast<Real_t *>(malloc(sizeof(Real_t) * numElem8)) ;
+      m_gzd = static_cast<Real_t *>(malloc(sizeof(Real_t) * numElem8)) ;
+   }
+
 } // End constructor
 
 
